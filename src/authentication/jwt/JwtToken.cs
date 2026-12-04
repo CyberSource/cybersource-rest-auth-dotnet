@@ -23,6 +23,9 @@ namespace AuthenticationSdk.authentication.jwt
             KeyPass = merchantConfig.KeyPass;
             X509Certificate2Collection certs = Cache.FetchCachedCertificate(P12FilePath, KeyPass);
             Certificate = Cache.GetCertBasedOnKeyAlias(certs, merchantConfig.KeyAlias);
+            // Expiry guard on the JWT/mTLS identity cert: the MLE path is not always exercised,
+            // so this is the only pre-flight notAfter check on the signing certificate.
+            CertificateUtility.ValidateCertificateExpiry(Certificate, merchantConfig.KeyAlias, Constants.MLE_CACHE_IDENTIFIER_FOR_JWT_SIGNING, Cache.Logger);
         }
 
         #region NEW CONSTRUCTOR
@@ -60,6 +63,9 @@ namespace AuthenticationSdk.authentication.jwt
                 KeyPass = merchantCredentialSettings.KeyPass;
                 X509Certificate2Collection certs = cache.FetchCachedCertificate(P12FilePath, KeyPass);
                 Certificate = cache.GetCertBasedOnKeyAlias(certs, merchantCredentialSettings.KeyAlias);
+                // Expiry guard on the JWT/mTLS identity cert: the MLE path is not always exercised,
+                // so this is the only pre-flight notAfter check on the signing certificate.
+                CertificateUtility.ValidateCertificateExpiry(Certificate, merchantCredentialSettings.KeyAlias, Constants.MLE_CACHE_IDENTIFIER_FOR_JWT_SIGNING, cache.Logger);
             }
         }
         #endregion

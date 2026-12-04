@@ -48,7 +48,11 @@ namespace AuthenticationSdk.util
 
         public static readonly string LOG_REQUEST_AFTER_MLE = "LOG_REQUEST_AFTER_MLE: ";
 
-        public static readonly string DEFAULT_TIME_OUT = "100000"; // Time in milliseconds
+        // Resilience fix: 100000ms (100s) let a vendor brown-out hold a
+        // merchant's calling thread 10-100x longer than its own request deadline. 12000ms matches
+        // the payment-sized budget the companion REST/SCMP/SOAP SDKs converged on for this same
+        // finding. A merchant can still set a longer "timeout" value explicitly for batch/report use.
+        public static readonly string DEFAULT_TIME_OUT = "12000"; // Time in milliseconds
 
         public static readonly string DefaultMaxConnectionPoolSize = "100";
 
@@ -60,6 +64,9 @@ namespace AuthenticationSdk.util
         public static readonly string ResponseMleAlgorithm = "RSA-OAEP-256";
 
         public static readonly string MLE_CACHE_IDENTIFIER_FOR_P12_CERT = "mleCertFromP12";
+
+        // Identifies the JWT-signing / mTLS identity certificate when validating expiry.
+        public static readonly string MLE_CACHE_IDENTIFIER_FOR_JWT_SIGNING = "jwtSigningIdentityCert";
 
         public static readonly string MLE_CACHE_KEY_IDENTIFIER_FOR_RESPONSE_PRIVATE_KEY = "mleResponsePrivateKeyFromFile";
 

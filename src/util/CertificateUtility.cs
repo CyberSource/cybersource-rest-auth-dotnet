@@ -96,23 +96,43 @@ namespace AuthenticationSdk.util
         public static void ValidateCertificateExpiry(X509Certificate2 certificate, string keyAlias, string mleCacheKeyIdentifier, ILoggerFactory loggerFactory = null)
         {
             ILogger logger = loggerFactory?.CreateLogger<CertificateUtility>() ?? NullLogger<CertificateUtility>.Instance;
+            ValidateCertificateExpiry(certificate, keyAlias, mleCacheKeyIdentifier, logger);
+        }
+
+        public static void ValidateCertificateExpiry(X509Certificate2 certificate, string keyAlias, string mleCacheKeyIdentifier, ILogger logger)
+        {
+            logger = logger ?? NullLogger<CertificateUtility>.Instance;
+
+            if (certificate == null)
+            {
+                // Nothing to validate; the caller is responsible for handling a missing certificate.
+                logger.LogDebug("Skipping certificate expiry validation because no certificate was provided.");
+                return;
+            }
 
             string warningMessageForNoExpiryDate = "Certificate does not have expiry date";
-            string warningMessageForCertificateExpiringSoon = "Certificate with alias {} is going to expire on {}. Please update the certificate before then.";
-            string warningMessageForExpiredCertificate = "Certificate with alias {} is expired as of {}. Please update the certificate.";
+            string warningMessageForCertificateExpiringSoon = "Certificate with alias {KeyAlias} is going to expire on {NotAfter}. Please update the certificate before then.";
+            string warningMessageForExpiredCertificate = "Certificate with alias {KeyAlias} is expired as of {NotAfter}. Please update the certificate.";
 
             if (Constants.MLE_CACHE_IDENTIFIER_FOR_CONFIG_CERT.Equals(mleCacheKeyIdentifier))
             {
                 warningMessageForNoExpiryDate = "Certificate for MLE Requests does not have expiry date from mleForRequestPublicCertPath in merchant configuration.";
-                warningMessageForCertificateExpiringSoon = "Certificate for MLE Requests with alias {} is going to expire on {}. Please update the certificate provided in mleForRequestPublicCertPath in merchant configuration before then.";
-                warningMessageForExpiredCertificate = "Certificate for MLE Requests with alias {} is expired as of {}. Please update the certificate provided in mleForRequestPublicCertPath in merchant configuration.";
+                warningMessageForCertificateExpiringSoon = "Certificate for MLE Requests with alias {KeyAlias} is going to expire on {NotAfter}. Please update the certificate provided in mleForRequestPublicCertPath in merchant configuration before then.";
+                warningMessageForExpiredCertificate = "Certificate for MLE Requests with alias {KeyAlias} is expired as of {NotAfter}. Please update the certificate provided in mleForRequestPublicCertPath in merchant configuration.";
             }
 
             if (Constants.MLE_CACHE_IDENTIFIER_FOR_P12_CERT.Equals(mleCacheKeyIdentifier))
             {
                 warningMessageForNoExpiryDate = "Certificate for MLE Requests does not have expiry date in the P12 file.";
-                warningMessageForCertificateExpiringSoon = "Certificate for MLE Requests with alias {} is going to expire on {}. Please update the P12 file before then.";
-                warningMessageForExpiredCertificate = "Certificate for MLE Requests with alias {} is expired as of {}. Please update the P12 file.";
+                warningMessageForCertificateExpiringSoon = "Certificate for MLE Requests with alias {KeyAlias} is going to expire on {NotAfter}. Please update the P12 file before then.";
+                warningMessageForExpiredCertificate = "Certificate for MLE Requests with alias {KeyAlias} is expired as of {NotAfter}. Please update the P12 file.";
+            }
+
+            if (Constants.MLE_CACHE_IDENTIFIER_FOR_JWT_SIGNING.Equals(mleCacheKeyIdentifier))
+            {
+                warningMessageForNoExpiryDate = "JWT/mTLS signing certificate does not have an expiry date.";
+                warningMessageForCertificateExpiringSoon = "JWT/mTLS signing certificate with alias {KeyAlias} is going to expire on {NotAfter}. Please update the P12 keystore before then.";
+                warningMessageForExpiredCertificate = "JWT/mTLS signing certificate with alias {KeyAlias} is expired as of {NotAfter}. Please update the P12 keystore.";
             }
 
             if (certificate.NotAfter == DateTime.MinValue)
@@ -122,8 +142,8 @@ namespace AuthenticationSdk.util
             }
             else if (certificate.NotAfter < DateTime.Now)
             {
-                // Certificate is already expired
-                logger.LogWarning(warningMessageForExpiredCertificate, keyAlias, certificate.NotAfter);
+                // Certificate is already expired: log as an error so the failure is surfaced, not swallowed.
+                logger.LogError(warningMessageForExpiredCertificate, keyAlias, certificate.NotAfter);
             }
             else
             {
@@ -209,8 +229,7 @@ namespace AuthenticationSdk.util
 
             try
             {
-                X509Certificate2Collection collection = new X509Certificate2Collection();
-                collection.Import(filePath, new System.Net.NetworkCredential(string.Empty, password).Password, Utility.GetP12KeyStorageFlags());
+                X509Certificate2Collection collection = Utility.LoadCertificatesFromP12(filePath, new System.Net.NetworkCredential(string.Empty, password).Password);
 
                 foreach (X509Certificate2 cert in collection)
                 {
@@ -293,9 +312,8 @@ namespace AuthenticationSdk.util
             {
                 logger.LogDebug($"Extracting MLE KID from P12 file: {filePath} for merchantId: {merchantId}");
 
-                // Load all certificates from P12 file
-                X509Certificate2Collection collection = new X509Certificate2Collection();
-                collection.Import(filePath, new System.Net.NetworkCredential(string.Empty, password).Password, Utility.GetP12KeyStorageFlags());
+                // Load all certificates from P12 file via BouncyCastle (no legacy CAPI provider).
+                X509Certificate2Collection collection = Utility.LoadCertificatesFromP12(filePath, new System.Net.NetworkCredential(string.Empty, password).Password);
 
                 if (collection.Count == 0)
                 {

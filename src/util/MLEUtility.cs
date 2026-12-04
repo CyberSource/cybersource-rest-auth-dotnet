@@ -230,7 +230,7 @@ namespace AuthenticationSdk.util
                 {
                     throw new MLEException("KEY_TYPE", "MLE Response private key is not an RSA key. Only RSA keys are supported for MLE decryption.");
                 }
-                string decryptedResponse = JWEUtilty.DecryptUsingRSAParameters(rsaKey.ExportParameters(true), jweResponseToken);
+                string decryptedResponse = DecryptResponseToken(rsaKey, jweResponseToken);
                 logger.LogDebug(logUtility.MaskSensitiveData(Constants.LOG_NETWORK_RESPONSE_AFTER_MLE_DECRYPTION + decryptedResponse));
                 return decryptedResponse;
             }
@@ -401,57 +401,7 @@ namespace AuthenticationSdk.util
                 {
                     throw new Exception("MLE Response private key is not an RSA key. Only RSA keys are supported for MLE decryption.");
                 }
-                string decryptedResponse;
-#if NETSTANDARD2_1_OR_GREATER || NET8_0_OR_GREATER
-                // Generate a fresh, single-use transient password for the in-memory key round-trip.
-                // This password is only used to export and immediately re-import the private key
-                // within this method; it is never persisted, transmitted, or reused. Two concatenated
-                // GUIDs (~244 bits) provide ample, unguessable entropy for a value that never leaves
-                // this process.
-                char[] tempPassword = (Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N")).ToCharArray();
-                byte[] encryptedPkcs8 = null;
-                try
-                {
-                    encryptedPkcs8 = rsaKey.ExportEncryptedPkcs8PrivateKey(tempPassword, new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 1));
-                    using (var fullyUnlockedRSA = RSA.Create())
-                    {
-                        fullyUnlockedRSA.ImportEncryptedPkcs8PrivateKey(tempPassword, encryptedPkcs8, out _);
-                        RSAParameters rsaParameters = fullyUnlockedRSA.ExportParameters(true);
-                        try
-                        {
-                            decryptedResponse = JWEUtilty.DecryptUsingRSAParameters(rsaParameters, jweResponseToken);
-                        }
-                        finally
-                        {
-                            // Clear sensitive private key material from memory
-                            ClearRSAParameters(ref rsaParameters);
-                        }
-                    }
-                }
-                finally
-                {
-                    // Clear sensitive data from memory
-                    Array.Clear(tempPassword, 0, tempPassword.Length);
-                    if (encryptedPkcs8 != null)
-                    {
-                        Array.Clear(encryptedPkcs8, 0, encryptedPkcs8.Length);
-                    }
-                }
-#else
-                // netstandard2.0 / .NET Framework do not support ExportEncryptedPkcs8PrivateKey /
-                // ImportEncryptedPkcs8PrivateKey, so export the private key parameters directly and
-                // clear them immediately after use.
-                RSAParameters rsaParameters = rsaKey.ExportParameters(true);
-                try
-                {
-                    decryptedResponse = JWEUtilty.DecryptUsingRSAParameters(rsaParameters, jweResponseToken);
-                }
-                finally
-                {
-                    // Clear sensitive private key material from memory
-                    ClearRSAParameters(ref rsaParameters);
-                }
-#endif
+                string decryptedResponse = DecryptResponseToken(rsaKey, jweResponseToken);
                 logger.LogDebug(logUtility.MaskSensitiveData(Constants.LOG_NETWORK_RESPONSE_AFTER_MLE_DECRYPTION + decryptedResponse));
                 return decryptedResponse;
             }
@@ -474,6 +424,71 @@ namespace AuthenticationSdk.util
                 string errorMessage = $"MLE Response decryption failed: {e.Message}";
                 logger.LogError(e, errorMessage);
                 throw new MLEException("DECRYPTION", errorMessage, e);
+            }
+        }
+
+        /// <summary>
+        /// Unwraps and decrypts an MLE response JWE with the supplied RSA private key.
+        /// Prefers exporting the key parameters so the RSA-OAEP-256 unwrap runs through BouncyCastle
+        /// (cross-platform, provider-independent). When the key cannot be exported — e.g. a Windows
+        /// CNG / ephemeral key materialised from a P12 on hosts with the Oct-2025 crypto-hardening
+        /// updates — it falls back to decrypting directly with the provider, which RSACng performs for
+        /// RSA-OAEP-256 without exporting the private key material.
+        /// </summary>
+        private static string DecryptResponseToken(RSA rsaKey, string jweResponseToken)
+        {
+            try
+            {
+#if NETSTANDARD2_1_OR_GREATER || NET8_0_OR_GREATER
+                // Round-trip the key through an encrypted PKCS#8 blob so a key whose export policy only
+                // permits encrypted export is fully unlocked. The transient password never leaves this
+                // process and is cleared immediately after use.
+                char[] tempPassword = (Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N")).ToCharArray();
+                byte[] encryptedPkcs8 = null;
+                try
+                {
+                    encryptedPkcs8 = rsaKey.ExportEncryptedPkcs8PrivateKey(tempPassword, new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 1));
+                    using (var fullyUnlockedRSA = RSA.Create())
+                    {
+                        fullyUnlockedRSA.ImportEncryptedPkcs8PrivateKey(tempPassword, encryptedPkcs8, out _);
+                        RSAParameters rsaParameters = fullyUnlockedRSA.ExportParameters(true);
+                        try
+                        {
+                            return JWEUtilty.DecryptUsingRSAParameters(rsaParameters, jweResponseToken);
+                        }
+                        finally
+                        {
+                            ClearRSAParameters(ref rsaParameters);
+                        }
+                    }
+                }
+                finally
+                {
+                    Array.Clear(tempPassword, 0, tempPassword.Length);
+                    if (encryptedPkcs8 != null)
+                    {
+                        Array.Clear(encryptedPkcs8, 0, encryptedPkcs8.Length);
+                    }
+                }
+#else
+                // netstandard2.0 / .NET Framework do not support ExportEncryptedPkcs8PrivateKey, so
+                // export the parameters directly and clear them immediately after use.
+                RSAParameters rsaParameters = rsaKey.ExportParameters(true);
+                try
+                {
+                    return JWEUtilty.DecryptUsingRSAParameters(rsaParameters, jweResponseToken);
+                }
+                finally
+                {
+                    ClearRSAParameters(ref rsaParameters);
+                }
+#endif
+            }
+            catch (CryptographicException)
+            {
+                // The private key cannot be exported (non-exportable Windows CNG / ephemeral key).
+                // Decrypt directly with the provider, which does not require exporting the key.
+                return JWEUtilty.DecryptUsingRSA(rsaKey, jweResponseToken);
             }
         }
 

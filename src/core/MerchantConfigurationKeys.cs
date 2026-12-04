@@ -303,7 +303,7 @@ namespace AuthenticationSdk.core
         /// <code>
         /// var networkConfig = new Dictionary&lt;string, string&gt;
         /// {
-        ///     { MerchantConfigurationKeys.MerchantNetworkSettingsKeys.TimeOut, "100000" },
+        ///     { MerchantConfigurationKeys.MerchantNetworkSettingsKeys.TimeOut, "12000" },
         ///     { MerchantConfigurationKeys.MerchantNetworkSettingsKeys.UseProxy, "false" }
         /// };
         /// </code>
@@ -312,7 +312,7 @@ namespace AuthenticationSdk.core
         {
             /// <summary>
             /// Optional configuration key for the HTTP timeout in milliseconds.
-            /// Default value: 100000 (100 seconds)
+            /// Default value: 12000 (12 seconds)
             /// Value: "timeout"
             /// </summary>
             public const string TimeOut = "timeout";

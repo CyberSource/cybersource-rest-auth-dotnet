@@ -1,6 +1,8 @@
 ﻿using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Org.BouncyCastle.Pkcs;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security;
@@ -34,7 +36,11 @@ namespace AuthenticationSdk.util
             }
 
 #if NETFRAMEWORK || NETSTANDARD2_0
-            return X509KeyStorageFlags.Exportable | X509KeyStorageFlags.MachineKeySet;
+            // EphemeralKeySet (CNG, in-memory) is not a compile-time symbol on these TFMs, but its
+            // runtime value (0x20) is honoured on .NET Framework 4.7.2+ / .NET Core 2.0+, routing the
+            // import through CNG instead of the legacy CAPI provider that the Oct-2025 Windows hardening
+            // updates (KB5066791/KB5066835) reject with NTE_BAD_PROV_TYPE (0x80090014).
+            return X509KeyStorageFlags.Exportable | (X509KeyStorageFlags)0x20;
 #else
             return X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet;
 #endif
@@ -88,7 +94,9 @@ namespace AuthenticationSdk.util
 
             try
             {
-                // Load the certificate (including private key) from the P12 file
+                // Load the certificate (including private key) from the P12 file. GetP12KeyStorageFlags
+                // routes this through CNG, so GetRSAPrivateKey returns an OAEP-SHA256-capable key and the
+                // load never hits the legacy CAPI provider the Oct-2025 Windows updates reject.
                 var cert = new X509Certificate2(
                     p12FilePath,
                     password == null ? string.Empty : new System.Net.NetworkCredential(string.Empty, password).Password, GetP12KeyStorageFlags()
@@ -125,6 +133,89 @@ namespace AuthenticationSdk.util
                 }
                 throw;
             }
+        }
+
+        /// <summary>
+        /// Loads the public certificates from a PKCS#12 keystore using BouncyCastle to parse the file.
+        /// Used for metadata-only reads (alias / serial / KID lookups) that never need the private key, so
+        /// the load never triggers Windows CryptoAPI provider negotiation and is immune to the Oct-2025
+        /// Windows hardening updates (KB5066791/KB5066835) that reject the legacy RSA provider with
+        /// NTE_BAD_PROV_TYPE (0x80090014) on .NET Framework / .NET Standard 2.0 hosts.
+        /// </summary>
+        internal static X509Certificate2Collection LoadCertificatesFromP12(string p12FilePath, string password)
+        {
+            if (string.IsNullOrWhiteSpace(p12FilePath))
+            {
+                throw new ArgumentException("File path cannot be null or empty", nameof(p12FilePath));
+            }
+
+            char[] passwordChars = (password ?? string.Empty).ToCharArray();
+            Pkcs12Store store;
+            try
+            {
+                store = LoadPkcs12Store(p12FilePath, passwordChars);
+            }
+            finally
+            {
+                Array.Clear(passwordChars, 0, passwordChars.Length);
+            }
+
+            var collection = new X509Certificate2Collection();
+            var thumbprints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (string alias in store.Aliases)
+            {
+                X509CertificateEntry entry;
+                if (store.IsKeyEntry(alias))
+                {
+                    X509CertificateEntry[] chain = store.GetCertificateChain(alias);
+                    entry = chain != null && chain.Length > 0 ? chain[0] : null;
+                }
+                else
+                {
+                    entry = store.GetCertificate(alias);
+                }
+
+                if (entry == null)
+                {
+                    continue;
+                }
+
+                var certificate = new X509Certificate2(entry.Certificate.GetEncoded());
+                if (thumbprints.Add(certificate.Thumbprint))
+                {
+                    collection.Add(certificate);
+                }
+            }
+
+            return collection;
+        }
+
+        private static Pkcs12Store LoadPkcs12Store(string p12FilePath, char[] password)
+        {
+            Pkcs12Store store = new Pkcs12StoreBuilder().Build();
+            try
+            {
+                using (FileStream fileStream = File.OpenRead(p12FilePath))
+                {
+                    store.Load(fileStream, password);
+                }
+            }
+            catch (Exception ex) when (IsKeystoreIntegrityFailure(ex))
+            {
+                // Normalize so callers can surface a password-specific message without leaking the password.
+                throw new CryptographicException("The specified network password is not correct.", ex);
+            }
+
+            return store;
+        }
+
+        private static bool IsKeystoreIntegrityFailure(Exception ex)
+        {
+            string message = ex.Message ?? string.Empty;
+            return message.IndexOf("integrity", StringComparison.OrdinalIgnoreCase) >= 0
+                || message.IndexOf("MAC", StringComparison.OrdinalIgnoreCase) >= 0
+                || message.IndexOf("password", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         public static SecureString ConvertStringToSecureString(string password)
