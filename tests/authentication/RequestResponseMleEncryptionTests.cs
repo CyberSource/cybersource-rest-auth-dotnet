@@ -171,6 +171,22 @@ namespace AuthenticationSdkTests.NetCore.authentication
         }
 
         [Test]
+        public void ResponseMle_WithDirectNonExportablePrivateKeyObject_DecryptsToOriginal()
+        {
+            // Simulate a CNG/ephemeral key that can decrypt but cannot be exported, forcing the
+            // Option A fallback path (provider decrypt) in MLEUtility.DecryptResponseToken.
+            using (RSA privateKey = LoadTestCertificate().GetRSAPrivateKey())
+            using (RSA nonExportableKey = new NonExportableRsa(privateKey))
+            {
+                string encryptedResponseBody = BuildEncryptedResponseBody(ResponsePayload);
+
+                string decryptedResponse = MLEUtility.DecryptMleResponsePayload(
+                    JwtP12Credentials(), ResponseMleWithKeyObject(nonExportableKey, ExpectedKid), encryptedResponseBody);
+
+                Assert.That(decryptedResponse, Is.EqualTo(ResponsePayload));
+            }
+        }
+        [Test]
         public void ResponseMle_WithEmptyEncryptedToken_ReturnsBodyUnchanged()
         {
             // When the encryptedResponse token is empty the SDK falls back to returning the body verbatim
@@ -359,6 +375,60 @@ namespace AuthenticationSdkTests.NetCore.authentication
             return Convert.FromBase64String(value);
         }
 
+        private sealed class NonExportableRsa : RSA
+        {
+            private readonly RSA _inner;
+
+            public NonExportableRsa(RSA inner)
+            {
+                _inner = inner ?? throw new ArgumentNullException(nameof(inner));
+            }
+
+            public override string KeyExchangeAlgorithm => _inner.KeyExchangeAlgorithm;
+
+            public override string SignatureAlgorithm => _inner.SignatureAlgorithm;
+
+            public override int KeySize
+            {
+                get => _inner.KeySize;
+                set => _inner.KeySize = value;
+            }
+
+            public override KeySizes[] LegalKeySizes => _inner.LegalKeySizes;
+
+            public override byte[] Decrypt(byte[] data, RSAEncryptionPadding padding) => _inner.Decrypt(data, padding);
+
+            public override byte[] Encrypt(byte[] data, RSAEncryptionPadding padding) => _inner.Encrypt(data, padding);
+
+            public override RSAParameters ExportParameters(bool includePrivateParameters)
+            {
+                if (includePrivateParameters)
+                {
+                    throw new CryptographicException("The requested operation is not supported.");
+                }
+
+                return _inner.ExportParameters(false);
+            }
+
+            public override void ImportParameters(RSAParameters parameters) => _inner.ImportParameters(parameters);
+
+            public override byte[] SignHash(byte[] hash, HashAlgorithmName hashAlgorithm, RSASignaturePadding padding) =>
+                _inner.SignHash(hash, hashAlgorithm, padding);
+
+            public override bool VerifyHash(byte[] hash, byte[] signature, HashAlgorithmName hashAlgorithm, RSASignaturePadding padding) =>
+                _inner.VerifyHash(hash, signature, hashAlgorithm, padding);
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    _inner.Dispose();
+                }
+
+                base.Dispose(disposing);
+            }
+        }
         #endregion
     }
 }
+

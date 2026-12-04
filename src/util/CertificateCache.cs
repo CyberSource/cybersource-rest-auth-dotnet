@@ -192,7 +192,9 @@ namespace AuthenticationSdk.util
             string cacheKey = $"{merchantId}_{certificateIdentifier}";
             X509Certificate2 mleCertificate = GetMLECertBasedOnCacheKey(merchantConfig, cacheKey, certificateFilePath);
 
-            CertificateUtility.ValidateCertificateExpiry(mleCertificate, merchantConfig.KeyAlias, certificateIdentifier);
+            // Pass the cache's configured Logger so the expiry warning is not silently written to a
+            // NullLogger when this legacy (non ILoggerFactory) path is used.
+            CertificateUtility.ValidateCertificateExpiry(mleCertificate, merchantConfig.KeyAlias, certificateIdentifier, this.Logger);
             return mleCertificate;
         }
 
@@ -200,29 +202,29 @@ namespace AuthenticationSdk.util
         {
             ObjectCache cache = MemoryCache.Default;
 
-            if (!cache.Contains(cacheKey))
+            // Read the entry once. Contains() followed by a separate Get() is racy: a
+            // HostFileChangeMonitor eviction can drop the entry between the two calls, so the final
+            // Get() would return null and dereferencing it throws a bare NullReferenceException
+            // inside authorize. Reading once and returning from the local avoids that TOCTOU race.
+            CertInfo certInfo = cache.Get(cacheKey) as CertInfo;
+            if (certInfo == null || certInfo.Timestamp != File.GetLastWriteTime(certificateFilePath))
             {
-                SetupCache(merchantConfig, cacheKey, certificateFilePath);
-            }
-            else
-            {
-                CertInfo certInfo = (CertInfo) cache.Get(cacheKey);
-                if (certInfo == null || certInfo.Timestamp != File.GetLastWriteTime(certificateFilePath))
-                {
-                    SetupCache(merchantConfig, cacheKey, certificateFilePath);
-                }
+                certInfo = SetupCache(merchantConfig, cacheKey, certificateFilePath);
             }
 
-            return ((CertInfo)cache.Get(cacheKey)).MLECertificate;
+            if (certInfo == null || certInfo.MLECertificate == null)
+            {
+                throw new MLEException("MLE_CERT_NOT_FOUND",
+                    "No certificate found for MLE Request. Please provide the Request MLE certificate file path via " +
+                    "'mleForRequestPublicCertPath' in merchant configuration.");
+            }
+
+            return certInfo.MLECertificate;
         }
 
-        private void SetupCache(MerchantConfig merchantConfig, string cacheKey, string certificateFilePath)
+        private CertInfo SetupCache(MerchantConfig merchantConfig, string cacheKey, string certificateFilePath)
         {
-            var policy = new CacheItemPolicy();
-            var filePaths = new List<string>();
             var cachedFilePath = Path.GetFullPath(certificateFilePath);
-            filePaths.Add(cachedFilePath);
-            policy.ChangeMonitors.Add(new HostFileChangeMonitor(filePaths));
 
             ObjectCache cache = MemoryCache.Default;
 
@@ -255,6 +257,12 @@ namespace AuthenticationSdk.util
                         Timestamp = File.GetLastWriteTime(certificateFilePath)
                     };
 
+                    // Construct the change monitor immediately before Set so the parse above does not
+                    // sit inside the watch window: a monitor already in a changed state can evict the
+                    // entry at insert time.
+                    var policy = new CacheItemPolicy();
+                    policy.ChangeMonitors.Add(new HostFileChangeMonitor(new List<string> { cachedFilePath }));
+
                     lock (mutex)
                     {
                         cache.Set(cacheKey, privateKeyInfo, policy);
@@ -265,7 +273,7 @@ namespace AuthenticationSdk.util
                     Logger.LogError($"Error loading MLE response private key from: {certificateFilePath}. Error: {e.Message}");
                     throw new Exception($"Error loading MLE response private key from: {certificateFilePath}. Error: {e.Message}", e);
                 }
-                return;
+                return null;
             }
 
             // ... existing code for other cacheKey cases ...
@@ -311,21 +319,31 @@ namespace AuthenticationSdk.util
                 Timestamp = File.GetLastWriteTime(certificateFilePath)
             };
 
+            // Construct the change monitor immediately before Set so the parse above does not sit
+            // inside the watch window: a monitor already in a changed state can evict the entry at
+            // insert time, which a later read would then surface as a NullReferenceException.
+            var certPolicy = new CacheItemPolicy();
+            certPolicy.ChangeMonitors.Add(new HostFileChangeMonitor(new List<string> { cachedFilePath }));
 
             lock(mutex)
             {
-                cache.Set(cacheKey, certInfo, policy);
+                cache.Set(cacheKey, certInfo, certPolicy);
             }
+
+            return certInfo;
         }
 
         private X509Certificate2Collection FetchCertificateCollectionFromP12File(string p12FilePath, string keyPassword)
         {
             var certificates = new X509Certificate2Collection();
+            // GetP12KeyStorageFlags routes the import through CNG, avoiding the legacy CAPI provider
+            // the Oct-2025 Windows updates reject while keeping the signing/decryption key usable.
             certificates.Import(p12FilePath, keyPassword, Utility.GetP12KeyStorageFlags());
 
             //return all certs in p12
             return certificates;
         }
+
         public AsymmetricAlgorithm GetMleResponsePrivateKeyFromFilePath(MerchantConfig merchantConfig)
         {
             string merchantId = merchantConfig.MerchantId;
